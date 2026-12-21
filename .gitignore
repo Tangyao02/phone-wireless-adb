@@ -1,0 +1,13 @@
+# local state / private config
+.phone-adb/
+profile.json
+last-phone.json
+
+# binaries and artifacts
+*.apk
+*.png
+*.log
+
+# OS junk
+.DS_Store
+Thumbs.db

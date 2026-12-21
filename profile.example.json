@@ -1,0 +1,13 @@
+{
+  "_comment": "Copy this file to %USERPROFILE%\\.phone-adb\\profile.json (Windows) or ~/.phone-adb/profile.json and fill only the fields you need. CLI arguments override every field. Empty string / 0 = auto-detect or not set.",
+  "adbPath": "",
+  "tailscalePath": "",
+  "warpCliPath": "",
+  "ip": "192.168.1.50",
+  "port": 0,
+  "model": "",
+  "serial": "",
+  "fixedPort": 5555,
+  "noWarp": false,
+  "noTailscale": false
+}
