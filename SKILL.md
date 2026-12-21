@@ -1,7 +1,7 @@
 ---
 name: phone-wireless-adb-generic
-description: 通用可移植版：任意 Android 11+ 手机 + 任意 Windows 电脑的无线调试 adb 一站式 SOP 与脚本。含新手从零接入（只有一根 USB 线 → 有线授权 → 装/登 Tailscale（可选）→ 钉固定端口 5555 → 拔线验收 wireless-only）、配对 / 连接 / 固定端口 / 装 APK / 跑 shell / 截屏。脚本只依赖 adb，Tailscale 与 WARP 均为可选且自动探测；不含任何特定机型、IP、用户名、盘符硬编码，靠 profile JSON 或命令行参数适配。
-whenToUse: 新用户/新手第一次把手机交给电脑控制（之前从没做过 USB 调试或无线 adb、手里只有一根数据线）要照着做接入流程时用；或任意 Android 11+ 手机 + Windows 电脑要无线 adb 配对、连接、固定端口、截屏、装 APK、跑 shell 时用。
+description: 通用可移植版：任意 Android 11+ 手机 + 任意 Windows 电脑的无线调试 adb 一站式 SOP 与脚本。含新手从零接入（只有一根 USB 线 → 有线授权 → 装/登 Tailscale（可选）→ 钉固定端口 5555 → 拔线验收 wireless-only）、配对 / 连接 / 固定端口 / 装 APK / 跑 shell / 截屏、mDNS 发现（discover）/ 保活重连（watch）/ 重置重连（reset）、以及给脚本和 AI Agent 用的 tap / swipe / key / text / open。脚本只依赖 adb，Tailscale 与 WARP 均为可选且自动探测；不含任何特定机型、IP、用户名、盘符硬编码，靠 profile JSON 或命令行参数适配。
+whenToUse: 新用户/新手第一次把手机交给电脑控制（之前从没做过 USB 调试或无线 adb、手里只有一根数据线）要照着做接入流程时用；或任意 Android 11+ 手机 + Windows 电脑要无线 adb 配对、连接、固定端口、截屏、装 APK、跑 shell、掉线保活重连、或让 Agent 点击/滑动/输入时用。
 enabled: true
 ---
 
@@ -115,6 +115,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $S -Action fixport
 | `pair` | `-PairPort` `-Code`（`-Ip` 可选） | `adb pair <ip>:<配对端口> <6位码>` |
 | `connect` | `-Port`（手机屏幕上的随机口）；已固定后可不带 | `adb connect <ip>:<port>`，校验 `device`，写 `~/.phone-adb/last-phone.json` |
 | `fixport` | 无（已连上）或 `-Port`（只有随机口时） | `adb tcpip <FixPort>` → disconnect → `adb connect <ip>:<FixPort>` → 校验 `device` + `service.adb.tcp.port` |
+| `discover` | 无（`-Ip` 可选，按 IP 过滤） | 同局域网下 `adb mdns services` 找 `_adb-tls-connect._tcp` 并自动 `adb connect`（随机口；跨网/Tailscale 不适用，仍用固定口） |
+| `watch` | 无（`-IntervalSec` 默认 30，`-MaxLoops` 默认 0=常驻，1=单次巡检） | 保活循环：目标 `<ip>:<FixPort>` 不是 `device` 就重连，只在状态变化时打印；适合常驻窗口/任务计划/cron |
+| `reset` | 无 | `adb kill-server` → `adb start-server` → `adb connect <ip>:<FixPort>`（治 stale/offline 假连接） |
+| `tap` | `-X` `-Y` | `input tap <X> <Y>`（像素坐标，分辨率用 `wm size` 看） |
+| `swipe` | `-X` `-Y` `-X2` `-Y2`（`-DurationMs` 默认 300） | `input swipe` |
+| `key` | `-Key HOME\|BACK\|ENTER\|POWER\|MENU\|VOLUME_UP\|VOLUME_DOWN\|WAKEUP\|SLEEP\|APP_SWITCH\|TAB\|DEL\|SPACE` 或 `KEYCODE_*`/数字 | `input keyevent` |
+| `text` | `-Text "..."` | `input text`（ASCII，空格自动转 `%s`，单引号已转义） |
+| `open` | `-Url <https://... 或 包名>` | 链接走 `am start -a android.intent.action.VIEW -d <url>`；合法包名走 `monkey -p <pkg> ... 1` 启动 App |
 | `install` | `-Apk <路径>` | `adb install -r -g`（小米等机型可能弹「USB 安装」确认框，见 §7） |
 | `shell` | `-Cmd "..."` | `adb shell "<Cmd>"` |
 | `screencap` | `-Out <png 路径>` | 截屏并 pull 到本地 |
@@ -140,7 +148,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $S -Action fixport
 ## 6. 固定端口：原理、边界、判据
 
 - **原理**：`adb -s <serial> tcpip 5555` 让手机上的 adbd 重启并监听 TCP 5555。**对无线连接直接发也有效，不需要插 USB**；执行后旧随机端口立刻失效，改连 `<ip>:5555`。
-- **生命期**：重启手机后失效（`service.adb.tcp.port` 不持久）；部分 ROM 关闭「无线调试」开关也会失效。失效后重跑 `fixport` / `bootstrap` 即可。
+- **生命期**：重启手机后失效（`service.adb.tcp.port` 不持久）；部分 ROM 关闭「无线调试」开关也会失效。Android 14+ 的增强安全机制还可能在一段时间休眠或切换网络后停用无线调试/换端口（Android 17 对「始终允许」的网络有改善）。失效后重跑 `fixport` / `bootstrap` 即可；掉线先用 `-Action reset` 或 `-Action watch -MaxLoops 1` 判断是假连接还是端口真的没了。
 - **能不能重启后还固定**：
   - 不 root：不能。Android 11+ 的无线调试端口由系统随机分配（30000–49999 区间），没有可写的持久化设置项。
   - 有 root：可改 `persist.adb.tcp.port` / `build.prop`（`service.adb.tcp.port=5555`）实现开机生效——本模板不覆盖 root 流程。
@@ -167,6 +175,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $S -Action fixport
 | `fixport not confirmed` | `tcpip` 后 4 秒没起来 / 被别的会话顶掉 | 再跑一次 `fixport`；`adb devices -l` 看有没有别的随机口 |
 | `verify` 提示 USB 仍在 | 还没拔线 | 物理拔掉数据线再跑 `verify` |
 | 重启手机后连不上 5555 | `adb tcpip` 不持久 | 插 USB 重跑 `bootstrap`；或无线调试页拿随机口 `connect` 后再 `fixport` |
+| `discover` 看不到任何服务 | PC 与手机不在同一 Wi-Fi / 没开无线调试页 / 走的是 Tailscale | 同 LAN 才用 mDNS；跨网用 `-Action connect`（固定口）
+| 设备显示 `offline` 假连接、重连无效 | adb server 状态陈旧 | `-Action reset`（`adb kill-server` 后重连固定口）
+| 掉线后不想人工重连 | 手机休眠/切网导致连接断 | `-Action watch`（常驻）或 `-Action watch -MaxLoops 1`（任务计划定时巡检）
+| `tap`/`swipe` 坐标不对 | 用了别台设备的分辨率 | 先 `-Action status` 看 `wm size`，按真实像素传 `-X -Y` |
 
 ## 8. 换一台手机 / 换一台电脑，最少要改什么
 

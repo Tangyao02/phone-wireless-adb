@@ -16,13 +16,21 @@
 #   .\phone-adb-generic.ps1 -Action bootstrap                     # NEW USER: from USB cable to wireless 5555 in one go
 #   .\phone-adb-generic.ps1 -Action bootstrap -WithTailscale -TailscaleApk C:\path\tailscale.apk
 #   .\phone-adb-generic.ps1 -Action verify                        # after unplugging USB: prove wireless works without cable
+#   .\phone-adb-generic.ps1 -Action discover                      # same Wi-Fi: find the random wireless-debugging port via mDNS and connect
+#   .\phone-adb-generic.ps1 -Action watch -IntervalSec 30         # keep-alive loop: reconnect the fixed port whenever it drops (MaxLoops 1 = single ensure)
+#   .\phone-adb-generic.ps1 -Action reset                         # adb kill-server + reconnect fixed port (fix stale/offline entries)
+#   .\phone-adb-generic.ps1 -Action tap -X 540 -Y 1200            # simple phone control for scripts/AI agents: tap / swipe / key / text / open
+#   .\phone-adb-generic.ps1 -Action swipe -X 500 -Y 1800 -X2 500 -Y2 600
+#   .\phone-adb-generic.ps1 -Action key -Key HOME
+#   .\phone-adb-generic.ps1 -Action text -Text "hello world"
+#   .\phone-adb-generic.ps1 -Action open -Url "https://example.com"   (or a package name to launch its app)
 #
 # Config: -Profile <json> | $env:PHONE_ADB_PROFILE | %USERPROFILE%\.phone-adb\profile.json
 # See ../profile.example.json for every profile field. CLI arguments override profile values.
 # No phone model, IP, user name or game-specific path is hard-coded in this file.
 
 param(
-  [ValidateSet('status','connect','pair','fixport','install','shell','screencap','bootstrap','verify')]
+  [ValidateSet('status','connect','pair','fixport','install','shell','screencap','bootstrap','verify','discover','watch','reset','tap','swipe','key','text','open')]
   [string]$Action = 'status',
   [string]$Ip = '',
   [int]$Port = 0,
@@ -32,6 +40,16 @@ param(
   [string]$Apk = '',
   [string]$Cmd = '',
   [string]$Out = '',
+  [int]$X = -1,
+  [int]$Y = -1,
+  [int]$X2 = -1,
+  [int]$Y2 = -1,
+  [int]$DurationMs = 300,
+  [string]$Key = '',
+  [string]$Text = '',
+  [string]$Url = '',
+  [int]$IntervalSec = 30,
+  [int]$MaxLoops = 0,
   [string]$Serial = '',
   [string]$Model = '',
   [string]$Profile = '',
@@ -502,6 +520,173 @@ switch ($Action) {
       Write-Host '[PASS] wireless-only control verified. Day-to-day command: adb connect <phone IP>'
     } else {
       Write-Host ("[FAIL] bare adb connect " + $ip + " did not reach " + $ip + ":" + $FixPort + ". Run -Action fixport (with -Port <random port on phone screen> if needed).")
+    }
+  }
+
+  # Same-LAN convenience (inspired by mDNS discovery in phantom-droid / KeepADB):
+  # Android advertises its random wireless-debugging port as _adb-tls-connect._tcp.
+  # Works only when PC and phone share the Wi-Fi/LAN; across Tailscale use the fixed port instead.
+  'discover' {
+    Write-Host '=== discover: find wireless-debugging services on the LAN (mDNS) ==='
+    $raw = @(& $Adb mdns services 2>&1 | ForEach-Object { [string]$_ })
+    $raw | ForEach-Object { Write-Host ('  ' + $_) }
+    $svc = @()
+    foreach ($l in $raw) {
+      $m = [regex]::Match($l, '^(\S+)\s+(\S+)\s+(\d+\.\d+\.\d+\.\d+):(\d+)\s*$')
+      if ($m.Success) {
+        $svc += [pscustomobject]@{ Name = $m.Groups[1].Value; Host = $m.Groups[2].Value; IP = $m.Groups[3].Value; Port = [int]$m.Groups[4].Value }
+      }
+    }
+    $conn = @($svc | Where-Object { $_.Name -match '_adb-tls-connect\._tcp' })
+    if ($conn.Count -eq 0) {
+      Write-Host '[--] no _adb-tls-connect._tcp service seen.'
+      Write-Host '[note] mDNS only works when PC and phone are on the SAME Wi-Fi/LAN and the phone Wireless debugging page was opened recently.'
+      Write-Host '[note] Across networks (Tailscale): use -Action connect (fixed port) or read the port on the phone screen.'
+      break
+    }
+    foreach ($s in $conn) {
+      if ($Ip -and $s.IP -ne $Ip) { continue }
+      $target = "$($s.IP):$($s.Port)"
+      Write-Host ("[discover] connect " + $target + " (" + $s.Name + ")")
+      & $Adb connect $target 2>&1 | ForEach-Object { Write-Host ('  ' + $_) }
+      Start-Sleep -Milliseconds 1200
+      $dev = & $Adb devices -l 2>&1
+      $hit = @($dev | Where-Object { [string]$_ -match ('^' + [regex]::Escape($target) + '\s+device\b') })
+      if ($hit.Count -gt 0) {
+        Save-State $target
+        Write-Host ("[ok] connected " + $target + " (random wireless port; run -Action fixport to pin " + $FixPort + ")")
+      } else {
+        Write-Host ('[!] ' + $target + ' did not reach state "device" (pair first with -Action pair, or accept the prompt on the phone).')
+      }
+    }
+  }
+
+  # Keep-alive watchdog (inspired by phantom-droid / KeepADB): poll the fixed-port target and reconnect when it drops.
+  # -MaxLoops 1 = one-shot "ensure connected" (good for Task Scheduler / cron); 0 = run until Ctrl+C.
+  'watch' {
+    Disable-WarpIfNeeded
+    $ip = Get-PhoneIp
+    $target = "$ip`:$FixPort"
+    if ($IntervalSec -le 0) { $IntervalSec = 30 }
+    Write-Host ("[watch] target=" + $target + " interval=" + $IntervalSec + "s maxLoops=" + $MaxLoops + " (0 = until stopped; Ctrl+C to stop)")
+    $last = ''
+    $n = 0
+    while ($true) {
+      $n++
+      $dev = & $Adb devices -l 2>&1
+      $state = 'offline'
+      foreach ($l in $dev) {
+        $s = [string]$l
+        if ($s -match ('^' + [regex]::Escape($target) + '\s+(device|offline|unauthorized)\b')) { $state = $Matches[1] }
+      }
+      if ($state -ne 'device') {
+        & $Adb connect $target 2>&1 | Out-Null
+        Start-Sleep -Milliseconds 1200
+        $dev = & $Adb devices -l 2>&1
+        $state = 'offline'
+        foreach ($l in $dev) {
+          $s = [string]$l
+          if ($s -match ('^' + [regex]::Escape($target) + '\s+(device|offline|unauthorized)\b')) { $state = $Matches[1] }
+        }
+      }
+      if ($state -eq 'device') { Save-State $target $FixPort }
+      $stamp = (Get-Date).ToString('HH:mm:ss')
+      if ($state -ne $last) {
+        Write-Host ("[watch] " + $stamp + " state=" + $state)
+        $last = $state
+      } elseif ($MaxLoops -gt 0) {
+        Write-Host ("[watch] " + $stamp + " state=" + $state)
+      }
+      if ($state -eq 'unauthorized') { Write-Host '[!] unauthorized: accept the prompt on the phone screen.' }
+      if ($MaxLoops -gt 0 -and $n -ge $MaxLoops) { break }
+      Start-Sleep -Seconds $IntervalSec
+    }
+  }
+
+  # Reset a stale adb server / offline entry (inspired by phantom-droid -r), then reconnect the fixed port.
+  'reset' {
+    Disable-WarpIfNeeded
+    Write-Host '[reset] adb kill-server'
+    & $Adb kill-server 2>&1 | ForEach-Object { Write-Host ('  ' + $_) }
+    Start-Sleep -Milliseconds 800
+    Write-Host '[reset] adb start-server'
+    & $Adb start-server 2>&1 | ForEach-Object { Write-Host ('  ' + $_) }
+    Start-Sleep -Milliseconds 800
+    $ip = ''
+    try { $ip = Get-PhoneIp } catch { Write-Host ('[reset] no phone IP: ' + $_.Exception.Message) }
+    if ($ip) {
+      $target = "$ip`:$FixPort"
+      Write-Host ("[reset] adb connect " + $target)
+      & $Adb connect $target 2>&1 | ForEach-Object { Write-Host ('  ' + $_) }
+      Start-Sleep -Milliseconds 1500
+      $dev = & $Adb devices -l 2>&1
+      $hit = @($dev | Where-Object { [string]$_ -match ('^' + [regex]::Escape($target) + '\s+device\b') })
+      if ($hit.Count -gt 0) {
+        Save-State $target $FixPort
+        Write-Host ("[ok] connected " + $target)
+      } else {
+        Write-Host ('[!] ' + $target + ' not connected after reset. If the phone rebooted or Wireless debugging was toggled, the fixed port is gone: rerun -Action bootstrap (USB) or -Action fixport -Port <random port on phone>.')
+      }
+    }
+  }
+
+  # Thin phone-control wrappers (same idea as aow / tailshell): handy for scripts and AI agents.
+  'tap' {
+    if ($X -lt 0 -or $Y -lt 0) { throw 'tap needs -X <px> -Y <px>' }
+    $serial = Get-ConnectedSerial
+    if (-not $serial) { throw 'no adb device connected; run -Action connect first' }
+    & $Adb -s $serial shell input tap $X $Y 2>&1 | ForEach-Object { Write-Host $_ }
+    Write-Host ("[ok] tap " + $X + " " + $Y + " -> " + $serial)
+  }
+
+  'swipe' {
+    if ($X -lt 0 -or $Y -lt 0 -or $X2 -lt 0 -or $Y2 -lt 0) { throw 'swipe needs -X -Y -X2 -Y2 (pixel coordinates)' }
+    if ($DurationMs -le 0) { $DurationMs = 300 }
+    $serial = Get-ConnectedSerial
+    if (-not $serial) { throw 'no adb device connected; run -Action connect first' }
+    & $Adb -s $serial shell input swipe $X $Y $X2 $Y2 $DurationMs 2>&1 | ForEach-Object { Write-Host $_ }
+    Write-Host ("[ok] swipe " + $X + "," + $Y + " -> " + $X2 + "," + $Y2 + " (" + $DurationMs + "ms) -> " + $serial)
+  }
+
+  'key' {
+    if (-not $Key) { throw 'key needs -Key HOME|BACK|ENTER|POWER|MENU|VOLUME_UP|VOLUME_DOWN|WAKEUP|SLEEP|APP_SWITCH|TAB|DEL|SPACE or a raw KEYCODE_* name' }
+    $serial = Get-ConnectedSerial
+    if (-not $serial) { throw 'no adb device connected; run -Action connect first' }
+    $map = @{
+      HOME = 'KEYCODE_HOME'; BACK = 'KEYCODE_BACK'; ENTER = 'KEYCODE_ENTER'; POWER = 'KEYCODE_POWER'
+      MENU = 'KEYCODE_MENU'; VOLUME_UP = 'KEYCODE_VOLUME_UP'; VOLUME_DOWN = 'KEYCODE_VOLUME_DOWN'
+      WAKEUP = 'KEYCODE_WAKEUP'; SLEEP = 'KEYCODE_SLEEP'; APP_SWITCH = 'KEYCODE_APP_SWITCH'
+      TAB = 'KEYCODE_TAB'; DEL = 'KEYCODE_DEL'; SPACE = 'KEYCODE_SPACE'
+    }
+    $k = $Key.ToUpper()
+    if ($map.ContainsKey($k)) { $k = $map[$k] }
+    & $Adb -s $serial shell input keyevent $k 2>&1 | ForEach-Object { Write-Host $_ }
+    Write-Host ("[ok] key " + $k + " -> " + $serial)
+  }
+
+  'text' {
+    if (-not $Text) { throw 'text needs -Text "..." (ASCII text; spaces become %s)' }
+    $serial = Get-ConnectedSerial
+    if (-not $serial) { throw 'no adb device connected; run -Action connect first' }
+    # Android input text uses %s for spaces; wrap in single quotes for the device shell and escape embedded quotes.
+    $safe = ($Text -replace ' ', '%s') -replace "'", "'\''"
+    & $Adb -s $serial shell ("input text '" + $safe + "'") 2>&1 | ForEach-Object { Write-Host $_ }
+    Write-Host ("[ok] text sent (" + $Text.Length + " chars) -> " + $serial)
+  }
+
+  'open' {
+    if (-not $Url) { throw 'open needs -Url <https://... | package.name>' }
+    $serial = Get-ConnectedSerial
+    if (-not $serial) { throw 'no adb device connected; run -Action connect first' }
+    if ($Url -match '^[a-zA-Z][a-zA-Z0-9+.-]*://') {
+      $safe = $Url -replace '"', ''
+      & $Adb -s $serial shell ("am start -a android.intent.action.VIEW -d `"" + $safe + "`"") 2>&1 | ForEach-Object { Write-Host $_ }
+      Write-Host ("[ok] open url -> " + $serial)
+    } elseif ($Url -match '^[A-Za-z0-9_.]+$') {
+      & $Adb -s $serial shell monkey -p $Url -c android.intent.category.LAUNCHER 1 2>&1 | ForEach-Object { Write-Host $_ }
+      Write-Host ("[ok] launch package " + $Url + " -> " + $serial)
+    } else {
+      throw 'open needs a URL (scheme://...) or a valid package name (letters, digits, dots, underscores)'
     }
   }
 
